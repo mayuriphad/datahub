@@ -15,6 +15,26 @@ the one you are on and the one you are moving to, not just the target.
 
 ## Next
 
+### Kafka: JSON Schema and Protobuf topics now carry their schema's annotations ([#21814](https://github.com/datahub-project/datahub/pull/21814))
+
+**Affected config:** Kafka recipes that ingest topics whose value schema in the schema registry is JSON Schema or
+Protobuf.
+
+**Now:** those topics are read the way Avro topics already were.
+
+- The schema's description (JSON Schema `description`, Protobuf comments) becomes the topic and field descriptions.
+- Keywords outside the JSON Schema vocabulary (for example `x-owner` or `tags`), and Protobuf custom options, are kept
+  in each field's JSON properties. With `meta_mapping`, `field_meta_mapping` or `schema_tags_field` set, they add
+  owners, tags, glossary terms and structured properties, as they do for Avro.
+- Keywords written next to a JSON Schema `$ref` are kept, so a `description` beside a `$ref` now replaces the
+  referenced schema's.
+- Non-Avro topics get a `Schema Record Name` custom property naming the value message or title.
+
+**Action:** none for most recipes. Expect new descriptions and, where your mappings match these annotations, new
+owners, tags, terms and structured properties on JSON Schema and Protobuf topics. The new `write_semantics: PATCH`
+option merges them with values already in DataHub instead of replacing them; it needs a DataHub connection (the
+`datahub-rest` sink or `datahub_api`).
+
 ### MicroStrategy: warehouse upstreams for datasets without report SQL ([#21713](https://github.com/datahub-project/datahub/pull/21713))
 
 **Affected config:** MicroStrategy recipes with `extract_lineage` and `extract_model_lineage` on (both default) whose
