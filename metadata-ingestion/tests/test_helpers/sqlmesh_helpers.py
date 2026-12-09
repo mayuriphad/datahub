@@ -61,7 +61,7 @@ def _patch_sqlmesh(
 
 
 def install_sqlglot_backed_column_dependencies(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, normalize_schema: bool = False
 ) -> None:
     """Stand-ins for the SQLMesh lineage functions, built on real sqlglot the
     way SQLMesh builds them: the model's whole query is qualified against
@@ -71,12 +71,16 @@ def install_sqlglot_backed_column_dependencies(
     ``mapping_schema`` (normalized, unquoted keys) and ``dialect``; upstream
     names come back as ``CATALOG.DB.TABLE`` without quotes. Like SQLMesh, the
     qualified query is cached per model name in ``CACHE`` and reused by the
-    model's later calls, whatever their qualify options."""
+    model's later calls, whatever their qualify options.
+
+    ``normalize_schema`` normalizes the mapping schema's keys for the dialect,
+    as SQLMesh's ``normalize_mapping_schema`` does, so unquoted keys may be
+    given in any case."""
 
     cache: Dict[str, Tuple[int, exp.Expr, Scope]] = {}
 
     def _normalize_mapping_schema(schema: Dict, dialect: str) -> MappingSchema:
-        return MappingSchema(schema, dialect=dialect, normalize=False)
+        return MappingSchema(schema, dialect=dialect, normalize=normalize_schema)
 
     def _normalize_model_name(
         table: exp.Table, default_catalog: Any, dialect: str

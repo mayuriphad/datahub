@@ -1583,6 +1583,10 @@ class TestColumnLineageFailures:
         [warning] = _warnings_with_title(source, "Column lineage extraction failed")
         [context] = list(warning.context)
         assert context.startswith("marts.product_names (BAD: ")
+        # The reason names the unknown column, whatever sqlglot's wording.
+        assert "NOPE" in context.upper()
+        # Internal exception class names stay out of the report.
+        assert "Error" not in context
         assert "PRODUCT_NAME" not in context
         assert "Python" not in warning.message + context
 
@@ -1743,6 +1747,8 @@ class TestColumnLineageFailures:
         assert list(source.report.column_lineage_failures) == [
             f"marts.flattened.{failed}"
         ]
+        [warning] = _warnings_with_title(source, "Column lineage extraction failed")
+        assert "NOPE" in list(warning.context)[0].upper()
 
     def test_pivoted_source_keeps_lineage_on_the_per_column_check(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1772,52 +1778,53 @@ class TestColumnLineageFailures:
         assert lineage == {"category)": ["productcategory)"]}
         assert list(source.report.column_lineage_failures) == ["marts.pivoted.BAD"]
 
-    def test_one_column_failing_after_qualification_keeps_the_model_strict(
+    def test_pivoted_cte_reference_checks_the_pivot_output(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # EXTRA isn't in the query: the query qualified (and is cached), so
-        # only EXTRA fails and the other columns still get SQLMesh's own
-        # strict answer.
+        # A CTE pivoted where it is read is an exp.Table source, not a scope;
+        # p.nope must still fail instead of tracing to every column of c.
         install_sqlglot_backed_column_dependencies(monkeypatch)
-        from sqlmesh.core import lineage as sqlmesh_lineage
-
-        strict_calls: List[str] = []
-        strict = sqlmesh_lineage.column_dependencies
-
-        def _counting(ctx: Any, model_name: str, column: Any) -> Any:
-            strict_calls.append(column.name)
-            return strict(ctx, model_name, column)
-
-        monkeypatch.setattr(sqlmesh_lineage, "column_dependencies", _counting)
         source = _make_source()
         model = _make_sql_model(
-            "marts.products",
-            "SELECT p.product_name, p.product_id FROM sf.raw.products AS p",
-            ["EXTRA", "PRODUCT_NAME", "PRODUCT_ID"],
+            "marts.pivoted",
+            """
+            WITH c AS (SELECT p.productcategory, p.product_name, p.product_id
+                       FROM sf.raw.products AS p)
+            SELECT pv.productcategory AS category, pv.a_total AS a, pv.nope AS bad
+            FROM c PIVOT(
+                SUM(product_id) FOR product_name IN ('a' AS a_total, 'b' AS b_total)
+            ) AS pv
+            """,
+            ["CATEGORY", "A", "BAD"],
             self.MAPPING_SCHEMA,
             "snowflake",
         )
 
-        workunits = _run_project(source, {"marts.products": model}, {})
+        workunits = _run_project(source, {"marts.pivoted": model}, {})
 
-        assert strict_calls == ["EXTRA", "PRODUCT_NAME", "PRODUCT_ID"]
-        assert len(_column_lineage(workunits)) == 2
-        assert list(source.report.column_lineage_failures) == ["marts.products.EXTRA"]
+        lineage = _column_lineage_map(workunits)
+        assert "bad)" not in lineage
+        # a_total is one of the pivot's outputs, not of c, so it must resolve.
+        assert "a)" in lineage
+        assert list(source.report.column_lineage_failures) == ["marts.pivoted.BAD"]
 
     @pytest.mark.parametrize(
         "cache_attrs",
         [
+            # Recognized cache: EXTRA fails after the query qualified.
+            pytest.param({}, id="recognized-cache"),
             pytest.param({"CACHE": UserDict()}, id="cache-not-a-dict"),
             pytest.param({"CACHE": {"marts.products": "unexpected"}}, id="odd-entry"),
             pytest.param(None, id="cache-removed"),
         ],
     )
-    def test_unrecognized_cache_keeps_the_model_strict(
+    def test_column_only_failure_keeps_the_model_strict(
         self, monkeypatch: pytest.MonkeyPatch, cache_attrs: Optional[dict]
     ) -> None:
-        # Telling a model-wide failure from a column-only one reads SQLMesh's
-        # private cache. If it changes shape, a column-only failure (EXTRA
-        # isn't in the query) must not be taken for a model-wide one.
+        # EXTRA isn't in the query, so only EXTRA fails and the other columns
+        # still get SQLMesh's own strict answer. Telling that from a model-wide
+        # failure reads SQLMesh's private cache; if the cache changes shape,
+        # the model must stay strict rather than be taken as failing whole.
         install_sqlglot_backed_column_dependencies(monkeypatch)
         from sqlmesh.core import lineage as sqlmesh_lineage
 
@@ -1874,35 +1881,84 @@ class TestColumnLineageFailures:
             "marts.product_names.EXTRA",
         ]
 
-    def test_unknown_column_read_from_a_table_traces_to_that_column(
+    def test_misspelled_table_column_fails_instead_of_inventing_a_field(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Read straight from a table, an unknown column traces to that name
-        # alone (no fan-out), so it keeps its edge like any other column. A
-        # read only in a join or filter costs no edges either.
+        # prodcut_name matches no declared column in any case, so the column
+        # fails rather than pointing at a field that doesn't exist.
         install_sqlglot_backed_column_dependencies(monkeypatch)
+        source = _make_source()
+        model = _make_sql_model(
+            "marts.products",
+            "SELECT p.product_id, p.prodcut_name AS name FROM sf.raw.products AS p",
+            ["PRODUCT_ID", "NAME"],
+            self.MAPPING_SCHEMA,
+            "snowflake",
+        )
+
+        workunits = _run_project(source, {"marts.products": model}, {})
+
+        assert _column_lineage_map(workunits) == {"product_id)": ["product_id)"]}
+        assert list(source.report.column_lineage_failures) == ["marts.products.NAME"]
+
+    @pytest.mark.parametrize(
+        "normalize_schema, mapping_schema",
+        [
+            pytest.param(False, MAPPING_SCHEMA, id="normalized-keys"),
+            pytest.param(
+                True,
+                {
+                    "sf": {
+                        "raw": {
+                            "Products": {
+                                "product_id": "INT",
+                                "Product_Name": "VARCHAR",
+                            }
+                        }
+                    }
+                },
+                id="keys-normalized-for-dialect",
+            ),
+        ],
+    )
+    def test_unknown_column_only_in_join_or_filter_is_reported(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        normalize_schema: bool,
+        mapping_schema: dict,
+    ) -> None:
+        # No output column's lineage reads s.status_cd or q.nope, so no column
+        # fails, but strict SQLMesh rejects the model for them.
+        install_sqlglot_backed_column_dependencies(
+            monkeypatch, normalize_schema=normalize_schema
+        )
         source = _make_source()
         model = _make_sql_model(
             "marts.active_products",
             """
-            WITH c AS (SELECT p.product_name, p.product_id FROM sf.raw.products AS p)
-            SELECT p.product_name, p.nope AS extra
+            SELECT p.product_name, q.product_id
             FROM sf.raw.products AS p
-            JOIN c ON p.product_id = c.missing
+            JOIN sf.raw.products AS q ON p.product_id = q.nope
             WHERE p.status_cd = 'A'
             """,
-            ["PRODUCT_NAME", "EXTRA"],
-            self.MAPPING_SCHEMA,
+            ["PRODUCT_NAME", "PRODUCT_ID"],
+            mapping_schema,
             "snowflake",
         )
 
         workunits = _run_project(source, {"marts.active_products": model}, {})
 
-        assert _column_lineage_map(workunits) == {
+        lineage = _column_lineage_map(workunits)
+        assert lineage == {
             "product_name)": ["product_name)"],
-            "extra)": ["nope)"],
+            "product_id)": ["product_id)"],
         }
         assert source.report.num_column_lineage_parse_failures == 0
+        [warning] = _warnings_with_title(
+            source, "Unknown columns outside column lineage"
+        )
+        [context] = list(warning.context)
+        assert "NOPE" in context.upper() and "STATUS_CD" in context.upper()
 
     def test_python_model_is_reported_as_python_not_as_a_failure(
         self, monkeypatch: pytest.MonkeyPatch
