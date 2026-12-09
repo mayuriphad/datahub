@@ -40,19 +40,22 @@ logger = logging.getLogger(__name__)
 # the report entry that lists a model's failed columns.
 _MAX_REASON_LENGTH = 200
 # Columns named per reason in the failure warning; the rest are counted. The
-# full list stays in report.column_lineage_failures.
+# total is report.num_column_lineage_parse_failures, and
+# report.column_lineage_failures keeps a sample of the names.
 _MAX_FAILED_COLUMNS_SHOWN = 10
 
 
 class _UnknownSourceColumnError(Exception):
-    """A traced column reads a column its source doesn't have."""
+    """A traced column reads a column its CTE or subquery doesn't output."""
 
 
 def _failure_reason(e: BaseException) -> str:
     lines = str(e).strip().splitlines()
     reason = lines[0].strip() if lines else ""
-    if not reason:
-        return type(e).__name__
+    if not isinstance(e, _UnknownSourceColumnError):
+        # Keeps an AttributeError from a sqlglot API change from reading like
+        # a problem with the model's SQL.
+        reason = f"{type(e).__name__}: {reason}" if reason else type(e).__name__
     if len(reason) > _MAX_REASON_LENGTH:
         return reason[: _MAX_REASON_LENGTH - 3] + "..."
     return reason
@@ -81,42 +84,30 @@ def _evict_cached_query(model: "SqlmeshModel") -> None:
         cache.pop(str(getattr(model, "name", "")), None)
 
 
-def _unknown_source_columns(
+def _unknown_derived_columns(
     query: "exp.Expr", schema: "MappingSchema"
 ) -> Dict[int, str]:
-    """Columns that name a column their source doesn't have, by node id.
+    """Columns read from a CTE or subquery that it doesn't output, by node id.
 
-    The check sqlglot's qualify_columns skips under
-    ``allow_partial_qualification``, applied to every scope: a column read from
-    a table must be in the table's declared columns, and one read from a CTE or
-    subquery must be one of its outputs. A source with no known columns, or
-    with "*", accepts any column.
-
-    Columns inside a PIVOT(...) are skipped: qualify_columns only gives them a
-    table after its check has run, so sqlglot never checks them, and against
-    the post-pivot columns they would all look unknown.
+    Part of the check sqlglot's qualify_columns skips under
+    ``allow_partial_qualification``. Only derived sources are checked: sqlglot
+    traces an unknown column of a CTE or subquery to every column that source
+    reads, so its lineage would be wrong. An unknown column read from a table
+    (pivoted or not) traces to just that column name, as DataHub's own SQL
+    parser does, which keeps a mis-cased column's edge to the declared column.
+    A source whose outputs include "*" accepts any column.
     """
-    from sqlglot import exp
     from sqlglot.optimizer.resolver import Resolver
-    from sqlglot.optimizer.scope import traverse_scope
+    from sqlglot.optimizer.scope import Scope, traverse_scope
 
     unknown: Dict[int, str] = {}
     for scope in traverse_scope(query):
         resolver = Resolver(scope, schema)
         for column in scope.columns:
             table = column.table
-            if not table or table not in scope.sources:
-                continue
-            if column.find_ancestor(exp.Pivot):
+            if not table or not isinstance(scope.sources.get(table), Scope):
                 continue
             source_columns: Any = resolver.get_source_columns(table)
-            source = scope.sources[table]
-            pivots = (
-                source.args.get("pivots") if isinstance(source, exp.Table) else None
-            )
-            if pivots and source_columns and "*" not in source_columns:
-                # Like sqlglot: checked against the first pivot's output columns.
-                source_columns = pivots[0].output_columns(source_columns)
             if (
                 source_columns
                 and column.name not in source_columns
@@ -134,15 +125,17 @@ class _ModelColumnDependencies:
     query before it traces any column, so one column that doesn't match its
     source ("Unknown column") fails every column of the model. After the first
     failure, the model's columns are traced with ``allow_partial_qualification``
-    (which skips that model-wide check) and the check is applied per column
-    instead: a column whose lineage reads an unknown source column fails with
-    no edges, and the others resolve.
+    (which skips that model-wide check). A column whose lineage reads a column
+    its CTE or subquery doesn't output fails with no edges (see
+    ``_unknown_derived_columns``), and the others resolve.
 
     Only a strict failure that happened before SQLMesh cached a qualified query
     (the model-wide qualification failed) switches the model. A failure after
     that, such as "Cannot find column", belongs to that column alone: the
     strictly qualified query stays cached and the model's other columns keep
-    using it.
+    using it. Telling the two apart reads SQLMesh's private query cache; if
+    the cache isn't in the shape this code knows, the model stays strict, so
+    each column fails on its own as it did before the fallback existed.
 
     The model stays on this path once switched: SQLMesh caches the qualified
     query per model, and once the partially qualified query is cached a strict
@@ -170,8 +163,6 @@ class _ModelColumnDependencies:
         # stay valid (and are recomputed if SQLMesh hands back another query).
         self._checked_query: Optional["exp.Expr"] = None
         self._unknown_columns: Dict[int, str] = {}
-        # Unknown columns some traced column's lineage reads.
-        self._traced_unknown_ids: Set[int] = set()
 
     def resolve(self, column: "exp.Column") -> Dict[str, Set[str]]:
         if not self._lenient:
@@ -179,10 +170,18 @@ class _ModelColumnDependencies:
                 return self._column_dependencies(
                     self._sqlmesh_ctx, self._model_name, column
                 )
-            except Exception:
-                if self._query_is_cached(any_model=True):
-                    # Qualification passed; this column alone failed.
+            except Exception as e:
+                if self._query_cached(any_model=True) is not False:
+                    # Qualification passed and this column alone failed, or
+                    # the cache can't tell us; either way, stay strict.
                     raise
+                # From here the model's lineage relies on the lenient trace,
+                # so keep the strict reason for anyone debugging a mismatch.
+                logger.debug(
+                    "Strict column lineage failed for %s; tracing its columns with partial qualification",
+                    self._model_name,
+                    exc_info=e,
+                )
                 self._lenient = True
         if self._model_error is not None:
             raise self._model_error
@@ -205,13 +204,12 @@ class _ModelColumnDependencies:
             # node expression is part of this tree.
             query = root.source.root()
             if query is not self._checked_query:
-                self._unknown_columns = _unknown_source_columns(
+                self._unknown_columns = _unknown_derived_columns(
                     query, self._mapping_schema()
                 )
                 self._checked_query = query
-                self._traced_unknown_ids = set()
         except Exception as e:
-            if not self._query_is_cached():
+            if self._query_cached() is False:
                 # The query never qualified, so no column of this model can.
                 self._model_error = e
             raise
@@ -229,7 +227,6 @@ class _ModelColumnDependencies:
             for source_column in traced.find_all(exp.Column)
             if id(source_column) in self._unknown_columns
         }
-        self._traced_unknown_ids |= unknown_ids
         unknown = sorted({self._unknown_columns[i] for i in unknown_ids})
         if unknown:
             # Fail the whole column, not just these sources: an edge set missing
@@ -250,21 +247,6 @@ class _ModelColumnDependencies:
                 parents[name].add(exp.to_column(node.name).name)
         return dict(parents)
 
-    def untraced_unknown_columns(self) -> List[str]:
-        """Unknown source columns no traced column's lineage reads.
-
-        Such a column sits in a join condition, a filter or another place that
-        feeds no output column, so it costs no edges but strict SQLMesh would
-        have rejected the model for it.
-        """
-        return sorted(
-            {
-                name
-                for column_id, name in self._unknown_columns.items()
-                if column_id not in self._traced_unknown_ids
-            }
-        )
-
     def _mapping_schema(self) -> "MappingSchema":
         if self._schema is None:
             from sqlmesh.core.dialect import normalize_mapping_schema
@@ -274,15 +256,24 @@ class _ModelColumnDependencies:
             )
         return self._schema
 
-    def _query_is_cached(self, any_model: bool = False) -> bool:
+    def _query_cached(self, any_model: bool = False) -> Optional[bool]:
+        """Whether SQLMesh cached a qualified query for this model.
+
+        None when SQLMesh's cache isn't the dict of ``(id(model), query,
+        scope)`` tuples this code knows, so callers can't tell either way.
+        """
         cache = _sqlmesh_query_cache()
-        entry = cache.get(str(getattr(self._model, "name", ""))) if cache else None
-        if not isinstance(entry, tuple) or not entry:
+        if cache is None:
+            return None
+        entry = cache.get(str(getattr(self._model, "name", "")))
+        if entry is None:
             return False
-        # SQLMesh stores (id(model), query, scope) and ignores entries for
-        # another model object. The strict call gets its model from the
-        # context, which needn't be this object; the entry is evicted after
-        # each model, so any entry under the name is that call's.
+        if not isinstance(entry, tuple) or len(entry) != 3:
+            return None
+        # SQLMesh ignores entries for another model object. The strict call
+        # gets its model from the context, which needn't be this object; the
+        # entry is evicted after each model, so any entry under the name is
+        # that call's.
         return any_model or entry[0] == id(self._model)
 
 
@@ -569,26 +560,8 @@ class LineageMixin(SqlmeshSourceBase):
 
         if failed_columns_by_reason:
             self._report_column_lineage_failures(model_name, failed_columns_by_reason)
-        untraced_unknown = resolver.untraced_unknown_columns()
-        if untraced_unknown:
-            self._report_untraced_unknown_columns(model_name, untraced_unknown)
 
         return fine_grained
-
-    def _report_untraced_unknown_columns(
-        self, model_name: str, columns: List[str]
-    ) -> None:
-        # Strict SQLMesh fails the whole model on these; the per-column check
-        # only fails the columns that read them, so one read only in a join or
-        # filter would otherwise go unreported.
-        shown = ", ".join(columns[:_MAX_FAILED_COLUMNS_SHOWN])
-        if len(columns) > _MAX_FAILED_COLUMNS_SHOWN:
-            shown += f" +{len(columns) - _MAX_FAILED_COLUMNS_SHOWN} more"
-        self.report.warning(
-            title="Unknown columns outside column lineage",
-            message="The model reads columns its sources don't declare, in places no output column's lineage covers (such as a join or filter); its column lineage edges are unaffected.",
-            context=f"{model_name}: Unknown column: {shown} (read by no traced column, e.g. in a join or filter; edges unaffected)",
-        )
 
     def _report_column_lineage_failures(
         self, model_name: str, failed_columns_by_reason: Dict[str, List[str]]
