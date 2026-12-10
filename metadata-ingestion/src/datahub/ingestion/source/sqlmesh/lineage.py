@@ -1,5 +1,6 @@
 import logging
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -7,7 +8,9 @@ from typing import (
     Dict,
     List,
     Optional,
+    Sequence,
     Set,
+    Tuple,
 )
 
 from datahub.emitter.mce_builder import make_schema_field_urn
@@ -49,6 +52,16 @@ class _UnknownSourceColumnError(Exception):
     """A traced column reads a column its source doesn't have."""
 
 
+@dataclass(frozen=True)
+class _SourceColumnIssue:
+    """A column read from a source that its lineage can't be trusted for."""
+
+    name: str
+    # A pivot output read from a pivoted table: the column exists, but the
+    # trace would point it at a table column of the same name.
+    pivot_output: bool = False
+
+
 def _failure_reason(e: BaseException) -> str:
     lines = str(e).strip().splitlines()
     reason = lines[0].strip() if lines else ""
@@ -87,10 +100,43 @@ def _evict_cached_query(model: "SqlmeshModel") -> None:
         cache.pop(str(getattr(model, "name", "")), None)
 
 
-def _unknown_source_columns(
+def _issues_message(issues: Sequence[_SourceColumnIssue]) -> str:
+    unknown = sorted({i.name for i in issues if not i.pivot_output})
+    pivot_outputs = sorted({i.name for i in issues if i.pivot_output})
+    parts = []
+    if unknown:
+        parts.append(f"Unknown column: {', '.join(unknown)}")
+    if pivot_outputs:
+        parts.append(
+            "PIVOT/UNPIVOT output read from a table can't be traced: "
+            + ", ".join(pivot_outputs)
+        )
+    return "; ".join(parts)
+
+
+def _pivot_output_names(
+    pivot: "exp.Pivot", pre_pivot_columns: Sequence[str]
+) -> Set[str]:
+    """The pivot's output names, for labelling a failure only.
+
+    sqlglot 30.8, which the sqlmesh extra resolves to, names an aliased IN value
+    "'a' AS a_total" instead of a_total, so the aliases are added. They aren't
+    accepted as columns: that sqlglot can't trace them either, and would point
+    them at every column of the pivoted source.
+    """
+    from sqlglot import exp
+
+    outputs = set(pivot.output_columns(pre_pivot_columns))
+    for field in pivot.fields:
+        if isinstance(field, exp.In):
+            outputs.update(e.alias for e in field.expressions if e.alias)
+    return outputs
+
+
+def _source_column_issues(
     query: "exp.Expr", schema: "MappingSchema"
-) -> Dict[int, str]:
-    """Columns that name a column their source doesn't have, by node id.
+) -> Dict[int, "_SourceColumnIssue"]:
+    """Columns whose lineage can't be trusted, by node id.
 
     The check sqlglot's qualify_columns skips under
     ``allow_partial_qualification``, applied to every scope. A column read from
@@ -103,6 +149,18 @@ def _unknown_source_columns(
     doesn't exist. A source with no known columns, or with "*", accepts any
     column.
 
+    A table pivoted where it's read is traced as if the pivot weren't there:
+    every column read through it gets an edge to the table column of the same
+    name. That's right for the columns the pivot passes through, but a pivot
+    output (``a_total`` in ``PIVOT(SUM(v) FOR k IN ('a' AS a_total))``) would
+    point at a column the table doesn't have, so those fail too. A pivoted CTE
+    or subquery traces through the pivot and only needs the name check. A
+    column read through a later pivot of a chain (``PIVOT(...) AS p1
+    UNPIVOT(...) AS p2``) fails the same way, as only the first is modelled.
+
+    Like the rest of this check, it only runs on the lenient path: a model
+    strict SQLMesh resolves keeps SQLMesh's own answer.
+
     Columns inside a PIVOT(...) are skipped: qualify_columns only gives them a
     table after its check has run, so sqlglot never checks them, and against
     the post-pivot columns they would all look unknown.
@@ -111,37 +169,81 @@ def _unknown_source_columns(
     from sqlglot.optimizer.resolver import Resolver
     from sqlglot.optimizer.scope import traverse_scope
 
-    unknown: Dict[int, str] = {}
+    issues: Dict[int, _SourceColumnIssue] = {}
     for scope in traverse_scope(query):
         resolver = Resolver(scope, schema)
+        # A table pivoted where it's read stays a source under its own alias,
+        # but the columns read through the pivot carry the pivot's alias.
+        # Alias -> (source name, position of the pivot in the chain).
+        pivot_aliases: Dict[str, Tuple[str, int]] = {}
+        for name, source in scope.sources.items():
+            if isinstance(source, exp.Table):
+                for position, pivot in enumerate(source.args.get("pivots") or []):
+                    if pivot.alias:
+                        pivot_aliases[pivot.alias] = (name, position)
         for column in scope.columns:
             table = column.table
-            if not table or table not in scope.sources:
-                continue
             if column.find_ancestor(exp.Pivot):
                 continue
-            source_columns: Any = resolver.get_source_columns(table)
-            if not source_columns or "*" in source_columns:
+            if table and table not in scope.sources:
+                table, position = pivot_aliases.get(table, ("", 0))
+                if position > 0:
+                    issues[id(column)] = _SourceColumnIssue(
+                        column.name, pivot_output=True
+                    )
+                    continue
+            if not table:
+                continue
+            pre_pivot_columns: Sequence[str] = resolver.get_source_columns(table)
+            if not pre_pivot_columns or "*" in pre_pivot_columns:
                 continue
             source = scope.sources[table]
+            # A pivoted CTE reference is an exp.Table under the pivot's alias,
+            # so it's told apart from a table by the bare name it reads; a
+            # qualified name (db.raw.orders) is a table even beside a CTE
+            # called orders.
+            is_table = (
+                isinstance(source, exp.Table)
+                and table not in scope.cte_sources
+                and (bool(source.db) or source.name not in scope.cte_sources)
+            )
             # A pivoted CTE reference is an exp.Table too, so pivots are checked
             # whatever they pivot.
             pivots = (
                 source.args.get("pivots") if isinstance(source, exp.Table) else None
             )
-            if pivots:
+            if not pivots:
+                if column.name in pre_pivot_columns or (
+                    is_table
+                    and column.name.lower() in {c.lower() for c in pre_pivot_columns}
+                ):
+                    continue
+                issues[id(column)] = _SourceColumnIssue(column.name)
+                continue
+            if not is_table:
                 # Like sqlglot: checked against the first pivot's output columns.
-                source_columns = pivots[0].output_columns(source_columns)
-            if column.name in source_columns:
+                if column.name not in pivots[0].output_columns(pre_pivot_columns):
+                    issues[id(column)] = _SourceColumnIssue(column.name)
                 continue
-            if (
-                isinstance(source, exp.Table)
-                and table not in scope.cte_sources
-                and column.name.lower() in {c.lower() for c in source_columns}
-            ):
+            # The pivot's own reads (aggregated and FOR columns) aren't passed
+            # through; columns of a subquery in its IN list belong to other
+            # sources.
+            consumed = {
+                c.name.lower()
+                for c in pivots[0].find_all(exp.Column)
+                if c.table in (table, "")
+            }
+            passed_through = {
+                c.lower() for c in pre_pivot_columns if c.lower() not in consumed
+            }
+            if column.name.lower() in passed_through:
                 continue
-            unknown[id(column)] = column.name
-    return unknown
+            issues[id(column)] = _SourceColumnIssue(
+                column.name,
+                pivot_output=column.name
+                in _pivot_output_names(pivots[0], pre_pivot_columns),
+            )
+    return issues
 
 
 class _ModelColumnDependencies:
@@ -153,7 +255,7 @@ class _ModelColumnDependencies:
     source ("Unknown column") fails every column of the model. After the first
     failure, the model's columns are traced with ``allow_partial_qualification``
     (which skips that model-wide check) and the check is applied per column
-    instead (see ``_unknown_source_columns``): a column whose lineage reads an
+    instead (see ``_source_column_issues``): a column whose lineage reads an
     unknown source column fails with no edges, and the others resolve.
 
     Only a strict failure that happened before SQLMesh cached a qualified query
@@ -189,7 +291,7 @@ class _ModelColumnDependencies:
         # The qualified query the unknown-column ids belong to; held so the ids
         # stay valid (and are recomputed if SQLMesh hands back another query).
         self._checked_query: Optional["exp.Expr"] = None
-        self._unknown_columns: Dict[int, str] = {}
+        self._column_issues: Dict[int, _SourceColumnIssue] = {}
         # Unknown columns some traced column's lineage reads.
         self._traced_unknown_ids: Set[int] = set()
 
@@ -233,7 +335,7 @@ class _ModelColumnDependencies:
             # node expression is part of this tree.
             query = root.source.root()
             if query is not self._checked_query:
-                self._unknown_columns = _unknown_source_columns(
+                self._column_issues = _source_column_issues(
                     query, self._mapping_schema()
                 )
                 self._checked_query = query
@@ -255,14 +357,15 @@ class _ModelColumnDependencies:
                 else (node.expression,)
             )
             for source_column in traced.find_all(exp.Column)
-            if id(source_column) in self._unknown_columns
+            if id(source_column) in self._column_issues
         }
         self._traced_unknown_ids |= unknown_ids
-        unknown = sorted({self._unknown_columns[i] for i in unknown_ids})
-        if unknown:
+        if unknown_ids:
             # Fail the whole column, not just these sources: an edge set missing
             # an input would read as complete lineage.
-            raise _UnknownSourceColumnError(f"Unknown column: {', '.join(unknown)}")
+            raise _UnknownSourceColumnError(
+                _issues_message([self._column_issues[i] for i in unknown_ids])
+            )
 
         parents: Dict[str, Set[str]] = defaultdict(set)
         for node in root.walk():
@@ -287,9 +390,11 @@ class _ModelColumnDependencies:
         """
         return sorted(
             {
-                name
-                for column_id, name in self._unknown_columns.items()
+                issue.name
+                for column_id, issue in self._column_issues.items()
                 if column_id not in self._traced_unknown_ids
+                # A pivot output exists; only a trace through it would be wrong.
+                and not issue.pivot_output
             }
         )
 

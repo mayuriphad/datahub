@@ -16,6 +16,8 @@ from unittest.mock import MagicMock, PropertyMock, patch
 import pytest
 import sqlglot
 from sqlglot import exp
+from sqlglot.optimizer import qualify
+from sqlglot.schema import MappingSchema
 
 from datahub.configuration.common import ConfigurationWarning
 from datahub.emitter.mce_builder import (
@@ -1378,6 +1380,15 @@ def _column_lineage(workunits: list) -> List[Any]:
     ]
 
 
+def _sqlglot_names_aliased_pivot_values() -> bool:
+    pivot = sqlglot.parse_one(
+        "SELECT * FROM t PIVOT(SUM(v) FOR k IN ('a' AS a_total)) AS p",
+        dialect="snowflake",
+    ).find(exp.Pivot)
+    assert pivot is not None
+    return "a_total" in pivot.output_columns(["k", "v"])
+
+
 def _column_lineage_map(workunits: list) -> Dict[str, List[str]]:
     """Each downstream field's upstream fields, keyed by the URN's last part."""
     return {
@@ -1803,10 +1814,116 @@ class TestColumnLineageFailures:
         workunits = _run_project(source, {"marts.pivoted": model}, {})
 
         lineage = _column_lineage_map(workunits)
-        assert "bad)" not in lineage
-        # a_total is one of the pivot's outputs, not of c, so it must resolve.
-        assert "a)" in lineage
-        assert list(source.report.column_lineage_failures) == ["marts.pivoted.BAD"]
+        if _sqlglot_names_aliased_pivot_values():
+            # a_total is one of the pivot's outputs, not of c, so it resolves.
+            assert lineage == {
+                "category)": ["productcategory)"],
+                "a)": ["product_id)"],
+            }
+            assert list(source.report.column_lineage_failures) == ["marts.pivoted.BAD"]
+        else:
+            # Older sqlglot (30.8, the version the sqlmesh extra resolves to)
+            # can't name the aliased pivot output, so it fails as it does
+            # strictly, rather than tracing to every column of c.
+            assert lineage == {"category)": ["productcategory)"]}
+            assert sorted(source.report.column_lineage_failures) == [
+                "marts.pivoted.A",
+                "marts.pivoted.BAD",
+            ]
+
+    def test_pivoted_table_keeps_only_pass_through_columns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Columns read through a table pivoted in place carry the pivot's
+        # alias, and the trace maps each to the table column of the same name.
+        # A pivot output (pv.a_total) has no such column and pv.nope doesn't
+        # exist at all, so both must fail instead of getting edges. s.missing
+        # fails strict qualification model-wide, as real SQLMesh does for this
+        # pivot, so the columns go through the per-column check.
+        install_sqlglot_backed_column_dependencies(monkeypatch)
+        source = _make_source()
+        model = _make_sql_model(
+            "marts.pivoted_table",
+            """
+            SELECT pv.productcategory AS category, pv.a_total AS a, pv.nope AS bad,
+                   (SELECT MAX(s.missing) FROM sf.raw.products AS s) AS extra
+            FROM sf.raw.products PIVOT(
+                SUM(product_id) FOR product_name IN ('a' AS a_total, 'b' AS b_total)
+            ) AS pv
+            """,
+            ["CATEGORY", "A", "BAD", "EXTRA"],
+            self.MAPPING_SCHEMA,
+            "snowflake",
+        )
+
+        workunits = _run_project(source, {"marts.pivoted_table": model}, {})
+
+        assert _column_lineage_map(workunits) == {"category)": ["productcategory)"]}
+        assert sorted(source.report.column_lineage_failures) == [
+            "marts.pivoted_table.A",
+            "marts.pivoted_table.BAD",
+            "marts.pivoted_table.EXTRA",
+        ]
+
+    @pytest.mark.parametrize(
+        "sql, expected",
+        [
+            pytest.param(
+                "SELECT pv.productcategory FROM sf.raw.products PIVOT(SUM(product_id)"
+                " FOR product_name IN (SELECT c.name FROM sf.raw.cats AS c"
+                " WHERE c.productcategory = 'x')) AS pv",
+                {},
+                id="in-subquery-columns-are-not-consumed",
+            ),
+            pytest.param(
+                'WITH products AS (SELECT 1 AS x) SELECT p."ProductCategory"'
+                " FROM sf.raw.products AS p CROSS JOIN products",
+                {},
+                id="qualified-table-named-like-a-cte",
+            ),
+            pytest.param(
+                "SELECT u.val, u.nm, u.productcategory FROM sf.raw.products"
+                " UNPIVOT(val FOR nm IN (product_id, product_name)) AS u",
+                {"NM": True, "VAL": True},
+                id="unpivot-outputs",
+            ),
+            pytest.param(
+                "SELECT p2.productcategory FROM sf.raw.products"
+                " PIVOT(SUM(product_id) FOR product_name IN ('a')) AS p1"
+                " UNPIVOT(v FOR n IN (\"'a'\")) AS p2",
+                {"PRODUCTCATEGORY": True},
+                id="later-pivot-in-a-chain",
+            ),
+        ],
+    )
+    def test_source_column_issues_around_pivots(
+        self, sql: str, expected: Dict[str, bool]
+    ) -> None:
+        # {column name: is a pivot output}; an empty dict means no issues.
+        schema = MappingSchema(
+            {
+                **self.MAPPING_SCHEMA,
+                "SF": {
+                    **self.MAPPING_SCHEMA["SF"],
+                    "RAW": {
+                        **self.MAPPING_SCHEMA["SF"]["RAW"],
+                        "CATS": {"NAME": "VARCHAR", "PRODUCTCATEGORY": "VARCHAR"},
+                    },
+                },
+            },
+            dialect="snowflake",
+        )
+        query = qualify.qualify(
+            sqlglot.parse_one(sql, dialect="snowflake"),
+            dialect="snowflake",
+            schema=schema,
+            allow_partial_qualification=True,
+            validate_qualify_columns=False,
+        )
+
+        issues = datahub_sqlmesh_lineage._source_column_issues(query, schema)
+
+        assert {i.name: i.pivot_output for i in issues.values()} == expected
 
     @pytest.mark.parametrize(
         "cache_attrs",
