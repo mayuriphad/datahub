@@ -149,6 +149,40 @@ def _pivot_output_names(
     return outputs
 
 
+def _pivot_consumed_columns(
+    pivot: "exp.Pivot", pre_pivot_columns: Sequence[str]
+) -> Set[str]:
+    """The declared columns a pivot reads, which it doesn't pass through.
+
+    PIVOT reads its aggregations' columns and the FOR column; UNPIVOT reads the
+    columns in its IN list. A subquery anywhere in the pivot (such as a PIVOT
+    IN list) reads its own sources, so its columns don't count.
+    """
+    from sqlglot import exp
+
+    if pivot.args.get("unpivot"):
+        read_from = [
+            e
+            for field in pivot.fields
+            if isinstance(field, exp.In)
+            for e in field.expressions
+        ]
+    else:
+        read_from = [
+            *pivot.expressions,
+            *(field.this for field in pivot.fields if isinstance(field, exp.In)),
+        ]
+    consumed: Set[str] = set()
+    for expression in read_from:
+        for column in expression.find_all(exp.Column):
+            if isinstance(column.find_ancestor(exp.Select, exp.Pivot), exp.Select):
+                continue
+            consumed.add(
+                _declared_spelling(column.name, pre_pivot_columns) or column.name
+            )
+    return consumed
+
+
 def _source_column_issues(
     query: "exp.Expr", schema: "MappingSchema"
 ) -> Dict[int, "_SourceColumnIssue"]:
@@ -239,17 +273,16 @@ def _source_column_issues(
             if not is_table:
                 # Like sqlglot: checked against the first pivot's output columns.
                 if column.name not in pivots[0].output_columns(pre_pivot_columns):
-                    issues[id(column)] = _SourceColumnIssue(column.name)
+                    issues[id(column)] = _SourceColumnIssue(
+                        column.name,
+                        # sqlglot 30.8 can't name an aliased IN value, so say
+                        # it's a pivot output rather than an unknown column.
+                        pivot_output=column.name
+                        in _pivot_output_names(pivots[0], pre_pivot_columns),
+                    )
                 continue
-            # The pivot's own reads (aggregated and FOR columns) aren't passed
-            # through; columns of a subquery in its IN list belong to other
-            # sources.
-            consumed = {
-                c.name.lower()
-                for c in pivots[0].find_all(exp.Column)
-                if c.table in (table, "")
-            }
-            passed_through = [c for c in pre_pivot_columns if c.lower() not in consumed]
+            consumed = _pivot_consumed_columns(pivots[0], pre_pivot_columns)
+            passed_through = [c for c in pre_pivot_columns if c not in consumed]
             # Same rule as an unpivoted table: one declared column, ignoring case.
             if _declared_spelling(column.name, passed_through) is not None:
                 continue

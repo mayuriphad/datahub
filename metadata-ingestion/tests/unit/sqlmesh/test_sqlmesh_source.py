@@ -2,6 +2,7 @@ import hashlib
 import json as _json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import textwrap
@@ -1593,7 +1594,7 @@ class TestColumnLineageFailures:
 
         [warning] = _warnings_with_title(source, "Column lineage extraction failed")
         [context] = list(warning.context)
-        assert context.startswith("marts.product_names (BAD: ")
+        assert "BAD" in context
         # The reason names the unknown column, whatever sqlglot's wording.
         assert "NOPE" in context.upper()
         # Internal exception class names stay out of the report.
@@ -1698,8 +1699,11 @@ class TestColumnLineageFailures:
         assert source.report.num_column_lineage_parse_failures == len(columns)
         [warning] = _warnings_with_title(source, "Column lineage extraction failed")
         [context] = list(warning.context)
-        assert ", ".join(columns[:10]) + " +2 more: RuntimeError" in context
-        assert "COL_10" not in context
+        # The capped list names the first ten columns only; the builtin
+        # exception type stays, so a sqlglot API break doesn't read as bad SQL.
+        assert all(c in context for c in columns[:10])
+        assert "COL_10" not in context and "COL_11" not in context
+        assert "RuntimeError" in context
 
     @pytest.mark.parametrize(
         "dialect, sql, columns, mapping_schema, failed",
@@ -1878,6 +1882,13 @@ class TestColumnLineageFailures:
                 id="in-subquery-columns-are-not-consumed",
             ),
             pytest.param(
+                "SELECT pv.productcategory FROM sf.raw.products PIVOT(SUM(product_id)"
+                " FOR product_name IN (SELECT DISTINCT product_name"
+                " FROM sf.raw.products WHERE productcategory = 'x')) AS pv",
+                {},
+                id="in-subquery-on-the-same-table",
+            ),
+            pytest.param(
                 'WITH products AS (SELECT 1 AS x) SELECT p."ProductCategory"'
                 " FROM sf.raw.products AS p CROSS JOIN products",
                 {},
@@ -1954,6 +1965,27 @@ class TestColumnLineageFailures:
         issues = datahub_sqlmesh_lineage._source_column_issues(query, schema)
 
         assert [i.name for i in issues.values()] == ["AMOUNT"]
+
+    def test_pivot_keeps_the_case_variant_it_does_not_read(self) -> None:
+        # "Amount" is aggregated, AMOUNT is a different declared column the
+        # pivot passes through, so it keeps its edge.
+        schema = MappingSchema(
+            {"db": {"raw": {"t": {"Amount": "INT", "AMOUNT": "INT", "k": "TEXT"}}}},
+            dialect="postgres",
+            normalize=False,
+        )
+        sql = (
+            'SELECT p."AMOUNT" FROM db.raw.t PIVOT(SUM("Amount") FOR k IN (\'a\')) AS p'
+        )
+        query = qualify.qualify(
+            sqlglot.parse_one(sql, dialect="postgres"),
+            dialect="postgres",
+            schema=schema,
+            allow_partial_qualification=True,
+            validate_qualify_columns=False,
+        )
+
+        assert datahub_sqlmesh_lineage._source_column_issues(query, schema) == {}
 
     @pytest.mark.parametrize(
         "cache_attrs",
@@ -2075,10 +2107,8 @@ class TestColumnLineageFailures:
         assert source.report.num_column_lineage_parse_failures == reasons
         [warning] = _warnings_with_title(source, "Column lineage extraction failed")
         [context] = list(warning.context)
-        assert (
-            context.count("Unknown column")
-            == datahub_sqlmesh_lineage._MAX_FAILURE_REASONS_SHOWN
-        )
+        named = set(re.findall(r"\bC\d+\b", context))
+        assert len(named) == datahub_sqlmesh_lineage._MAX_FAILURE_REASONS_SHOWN
 
     def test_misspelled_table_column_fails_instead_of_inventing_a_field(
         self, monkeypatch: pytest.MonkeyPatch

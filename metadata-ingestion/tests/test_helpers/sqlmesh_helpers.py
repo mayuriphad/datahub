@@ -35,8 +35,15 @@ def install_dialect_aware_column_dependencies(
             raise sqlglot.errors.SqlglotError(f"Cannot find column '{name}' in query.")
         return deps_by_model.get(model_name, {}).get(name, {})
 
+    # CACHE=None: with real sqlmesh installed, an empty real cache would read
+    # as "the query never qualified" and send a rejected column to real
+    # SQLMesh's lenient trace; an unrecognized cache keeps this stand-in's
+    # answer final.
     _patch_sqlmesh(
-        monkeypatch, "sqlmesh.core.lineage", column_dependencies=_column_dependencies
+        monkeypatch,
+        "sqlmesh.core.lineage",
+        column_dependencies=_column_dependencies,
+        CACHE=None,
     )
 
 
