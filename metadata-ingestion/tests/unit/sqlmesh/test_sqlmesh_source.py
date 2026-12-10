@@ -1907,6 +1907,19 @@ class TestColumnLineageFailures:
                 {"PRODUCTCATEGORY": True},
                 id="later-pivot-in-a-chain",
             ),
+            pytest.param(
+                "SELECT p2.typo FROM sf.raw.products"
+                " PIVOT(SUM(product_id) FOR product_name IN ('a')) AS p1"
+                " UNPIVOT(v FOR n IN (\"'a'\")) AS p2",
+                {"TYPO": False},
+                id="unknown-name-through-a-later-pivot",
+            ),
+            pytest.param(
+                'WITH q AS (SELECT 1 AS z) SELECT q."ProductCategory"'
+                " FROM sf.raw.products AS q",
+                {},
+                id="table-aliased-like-a-cte",
+            ),
         ],
     )
     def test_source_column_issues_around_pivots(
