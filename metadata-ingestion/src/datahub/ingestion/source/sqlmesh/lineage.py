@@ -46,10 +46,26 @@ _MAX_REASON_LENGTH = 200
 # total is report.num_column_lineage_parse_failures, and
 # report.column_lineage_failures keeps a sample of the names.
 _MAX_FAILED_COLUMNS_SHOWN = 10
+# Reasons named in that warning; each unknown column is its own reason, so a
+# wide model with many bad reads would otherwise make one huge entry.
+_MAX_FAILURE_REASONS_SHOWN = 10
 
 
 class _UnknownSourceColumnError(Exception):
     """A traced column reads a column its source doesn't have."""
+
+
+class _ModelLineageError(Exception):
+    """A model's query failed as a whole, so every remaining column fails."""
+
+
+def _declared_spelling(name: str, declared: Sequence[str]) -> Optional[str]:
+    """The declared column ``name`` refers to, ignoring case; None when no
+    declared column matches, or more than one does."""
+    if name in declared:
+        return name
+    matches = [c for c in declared if c.lower() == name.lower()]
+    return matches[0] if len(matches) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -215,7 +231,7 @@ def _source_column_issues(
             if not pivots:
                 if column.name in pre_pivot_columns or (
                     is_table
-                    and column.name.lower() in {c.lower() for c in pre_pivot_columns}
+                    and _declared_spelling(column.name, pre_pivot_columns) is not None
                 ):
                     continue
                 issues[id(column)] = _SourceColumnIssue(column.name)
@@ -287,6 +303,7 @@ class _ModelColumnDependencies:
         # A failure that isn't about one column (render error, ambiguous
         # schema): every remaining column fails with it, without re-running.
         self._model_error: Optional[Exception] = None
+        self._model_error_reason = ""
         self._schema: Optional["MappingSchema"] = None
         # The qualified query the unknown-column ids belong to; held so the ids
         # stay valid (and are recomputed if SQLMesh hands back another query).
@@ -315,7 +332,9 @@ class _ModelColumnDependencies:
                 )
                 self._lenient = True
         if self._model_error is not None:
-            raise self._model_error
+            # A new exception per column: re-raising the stored one would grow
+            # its traceback with every column of the model.
+            raise _ModelLineageError(self._model_error_reason) from self._model_error
         return self._resolve_lenient(column)
 
     def _resolve_lenient(self, column: "exp.Column") -> Dict[str, Set[str]]:
@@ -344,6 +363,7 @@ class _ModelColumnDependencies:
             if self._query_cached() is False:
                 # The query never qualified, so no column of this model can.
                 self._model_error = e
+                self._model_error_reason = _failure_reason(e)
             raise
 
         unknown_ids = {
@@ -378,15 +398,34 @@ class _ModelColumnDependencies:
                     default_catalog=self._sqlmesh_ctx.default_catalog,
                     dialect=self._model.dialect,
                 )
-                parents[name].add(exp.to_column(node.name).name)
+                column_name = exp.to_column(node.name).name
+                # A table read accepted ignoring case ("ProductCategory" for a
+                # declared PRODUCTCATEGORY) points at the declared column, so
+                # the edge names a field the table has even when column URNs
+                # keep their case.
+                declared = self._declared_columns(table)
+                parents[name].add(
+                    _declared_spelling(column_name, declared) or column_name
+                    if declared
+                    else column_name
+                )
         return dict(parents)
+
+    def _declared_columns(self, table: "exp.Table") -> Sequence[str]:
+        try:
+            return self._mapping_schema().column_names(table)
+        except Exception:
+            # Not a declared table (or an unexpected schema shape): keep the
+            # name as traced.
+            return []
 
     def untraced_unknown_columns(self) -> List[str]:
         """Unknown source columns no traced column's lineage reads.
 
-        Such a column sits in a join condition, a filter or another place that
-        feeds no output column, so it costs no edges but strict SQLMesh would
-        have rejected the model for it.
+        Such a column usually sits in a join condition, a filter or another
+        place that feeds no output column; it can also be read by a column
+        whose trace failed for another reason. Strict SQLMesh would have
+        rejected the model for it.
         """
         return sorted(
             {
@@ -623,8 +662,9 @@ class LineageMixin(SqlmeshSourceBase):
 
         model_name = str(getattr(model, "name", ""))
 
-        # A Python model has no SQL for SQLMesh to trace, so every column would
-        # fail; say that once instead of reporting it as a lineage failure.
+        # A Python model's query is a placeholder (each column CAST(NULL AS
+        # type) from a VALUES row), so it has no column lineage to trace; say
+        # that once instead of tracing every column for nothing.
         if getattr(model, "is_python", False) is True:
             self.report.info(
                 title="Column lineage not available for Python models",
@@ -728,8 +768,8 @@ class LineageMixin(SqlmeshSourceBase):
             shown += f" +{len(columns) - _MAX_FAILED_COLUMNS_SHOWN} more"
         self.report.warning(
             title="Unknown columns outside column lineage",
-            message="The model reads columns its sources don't declare, in places no output column's lineage covers (such as a join or filter); its column lineage edges are unaffected.",
-            context=f"{model_name}: Unknown column: {shown} (read by no traced column, e.g. in a join or filter; edges unaffected)",
+            message="The model reads columns its sources don't declare that no traced column's lineage reads, for example in a join or filter. Strict SQLMesh would reject the model for them.",
+            context=f"{model_name}: Unknown column: {shown}",
         )
 
     def _report_column_lineage_failures(
@@ -738,15 +778,22 @@ class LineageMixin(SqlmeshSourceBase):
         # Column lineage is a headline feature (include_column_lineage defaults
         # on), so failures must be visible in the summary — one entry per
         # model, naming the columns and SQLMesh's reason for each.
-        details = []
+        details: List[str] = []
+        hidden_reasons = hidden_columns = 0
         for reason, columns in sorted(failed_columns_by_reason.items()):
             self.report.num_column_lineage_parse_failures += len(columns)
             for col_name in columns:
                 self.report.column_lineage_failures.append(f"{model_name}.{col_name}")
+            if len(details) >= _MAX_FAILURE_REASONS_SHOWN:
+                hidden_reasons += 1
+                hidden_columns += len(columns)
+                continue
             shown = ", ".join(columns[:_MAX_FAILED_COLUMNS_SHOWN])
             if len(columns) > _MAX_FAILED_COLUMNS_SHOWN:
                 shown += f" +{len(columns) - _MAX_FAILED_COLUMNS_SHOWN} more"
             details.append(f"{shown}: {reason}")
+        if hidden_reasons:
+            details.append(f"+{hidden_reasons} more reasons ({hidden_columns} columns)")
         self.report.warning(
             title="Column lineage extraction failed",
             message="Could not resolve the upstream columns of some columns; they have no column lineage, while the model's other columns keep theirs.",

@@ -1648,6 +1648,8 @@ class TestColumnLineageFailures:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         install_sqlglot_backed_column_dependencies(monkeypatch)
+        # Imported here: sqlmesh is an optional extra (CI stubs the module), and
+        # the helper above installs the stand-in this test reads.
         from sqlmesh.core import lineage as sqlmesh_lineage
 
         cached_before_eviction: List[List[str]] = []
@@ -1943,6 +1945,8 @@ class TestColumnLineageFailures:
         # failure reads SQLMesh's private cache; if the cache changes shape,
         # the model must stay strict rather than be taken as failing whole.
         install_sqlglot_backed_column_dependencies(monkeypatch)
+        # Imported here: sqlmesh is an optional extra (CI stubs the module), and
+        # the helper above installs the stand-in this test reads.
         from sqlmesh.core import lineage as sqlmesh_lineage
 
         if cache_attrs is None:
@@ -1997,6 +2001,56 @@ class TestColumnLineageFailures:
             "marts.product_names.BAD",
             "marts.product_names.EXTRA",
         ]
+
+    def test_mis_cased_table_column_points_at_the_declared_column(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # With column URNs keeping their case, the edge must name the declared
+        # PRODUCTCATEGORY, not "ProductCategory" as written in the SQL, or it
+        # points at a field the table doesn't have.
+        install_sqlglot_backed_column_dependencies(monkeypatch)
+        source = _make_source({"convert_column_urns_to_lowercase": False})
+        model = _make_sql_model(
+            "marts.product_items",
+            self.PRODUCT_ITEMS_SQL,
+            ["EVENT_ID", "PRODUCT_NAME", "PRODUCT_CATEGORY"],
+            self.MAPPING_SCHEMA,
+            "snowflake",
+        )
+
+        workunits = _run_project(source, {"marts.product_items": model}, {})
+
+        assert _column_lineage_map(workunits)["PRODUCT_CATEGORY)"] == [
+            "PRODUCTCATEGORY)"
+        ]
+
+    def test_failure_warning_caps_the_reasons_it_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Each unknown column is its own reason; a wide model must still get one
+        # bounded warning, while the counters keep every column.
+        install_sqlglot_backed_column_dependencies(monkeypatch)
+        source = _make_source()
+        reasons = datahub_sqlmesh_lineage._MAX_FAILURE_REASONS_SHOWN + 2
+        selects = ", ".join(f"p.missing_{i} AS c{i}" for i in range(reasons))
+        model = _make_sql_model(
+            "marts.wide",
+            f"SELECT p.product_id, {selects} FROM sf.raw.products AS p",
+            ["PRODUCT_ID", *(f"C{i}" for i in range(reasons))],
+            self.MAPPING_SCHEMA,
+            "snowflake",
+        )
+
+        workunits = _run_project(source, {"marts.wide": model}, {})
+
+        assert _column_lineage_map(workunits) == {"product_id)": ["product_id)"]}
+        assert source.report.num_column_lineage_parse_failures == reasons
+        [warning] = _warnings_with_title(source, "Column lineage extraction failed")
+        [context] = list(warning.context)
+        assert (
+            context.count("Unknown column")
+            == datahub_sqlmesh_lineage._MAX_FAILURE_REASONS_SHOWN
+        )
 
     def test_misspelled_table_column_fails_instead_of_inventing_a_field(
         self, monkeypatch: pytest.MonkeyPatch
