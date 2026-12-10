@@ -249,10 +249,9 @@ def _source_column_issues(
                 for c in pivots[0].find_all(exp.Column)
                 if c.table in (table, "")
             }
-            passed_through = {
-                c.lower() for c in pre_pivot_columns if c.lower() not in consumed
-            }
-            if column.name.lower() in passed_through:
+            passed_through = [c for c in pre_pivot_columns if c.lower() not in consumed]
+            # Same rule as an unpivoted table: one declared column, ignoring case.
+            if _declared_spelling(column.name, passed_through) is not None:
                 continue
             issues[id(column)] = _SourceColumnIssue(
                 column.name,
@@ -412,11 +411,18 @@ class _ModelColumnDependencies:
         return dict(parents)
 
     def _declared_columns(self, table: "exp.Table") -> Sequence[str]:
+        from sqlglot.errors import SchemaError
+
         try:
             return self._mapping_schema().column_names(table)
-        except Exception:
-            # Not a declared table (or an unexpected schema shape): keep the
-            # name as traced.
+        except SchemaError as e:
+            # Not a declared table: the trace's own spelling is all there is.
+            logger.debug(
+                "No declared columns for %s in %s; keeping traced column names",
+                table.sql(),
+                self._model_name,
+                exc_info=e,
+            )
             return []
 
     def untraced_unknown_columns(self) -> List[str]:
@@ -675,7 +681,10 @@ class LineageMixin(SqlmeshSourceBase):
             return []
 
         resolver = _ModelColumnDependencies(
-            column_dependencies, sqlmesh_ctx, model, model_name
+            column_dependencies=column_dependencies,
+            sqlmesh_ctx=sqlmesh_ctx,
+            model=model,
+            model_name=model_name,
         )
         failed_columns_by_reason: Dict[str, List[str]] = defaultdict(list)
         fine_grained: List[FineGrainedLineageClass] = []
@@ -780,7 +789,10 @@ class LineageMixin(SqlmeshSourceBase):
         # model, naming the columns and SQLMesh's reason for each.
         details: List[str] = []
         hidden_reasons = hidden_columns = 0
-        for reason, columns in sorted(failed_columns_by_reason.items()):
+        # Largest reasons first, so the cap hides the rarest ones.
+        for reason, columns in sorted(
+            failed_columns_by_reason.items(), key=lambda item: (-len(item[1]), item[0])
+        ):
             self.report.num_column_lineage_parse_failures += len(columns)
             for col_name in columns:
                 self.report.column_lineage_failures.append(f"{model_name}.{col_name}")

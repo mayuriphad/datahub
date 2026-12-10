@@ -1927,6 +1927,34 @@ class TestColumnLineageFailures:
 
         assert {i.name: i.pivot_output for i in issues.values()} == expected
 
+    def test_pivot_pass_through_matching_two_columns_by_case_fails(self) -> None:
+        # Declared Amount and amount both match "AMOUNT" ignoring case, so the
+        # read is ambiguous: like the unpivoted case, it fails instead of
+        # getting an edge to a field neither of them is.
+        schema = MappingSchema(
+            {
+                "db": {
+                    "raw": {
+                        "t": {"Amount": "INT", "amount": "INT", "k": "TEXT", "v": "INT"}
+                    }
+                }
+            },
+            dialect="postgres",
+            normalize=False,
+        )
+        sql = "SELECT p.\"AMOUNT\" FROM db.raw.t PIVOT(SUM(v) FOR k IN ('a')) AS p"
+        query = qualify.qualify(
+            sqlglot.parse_one(sql, dialect="postgres"),
+            dialect="postgres",
+            schema=schema,
+            allow_partial_qualification=True,
+            validate_qualify_columns=False,
+        )
+
+        issues = datahub_sqlmesh_lineage._source_column_issues(query, schema)
+
+        assert [i.name for i in issues.values()] == ["AMOUNT"]
+
     @pytest.mark.parametrize(
         "cache_attrs",
         [
