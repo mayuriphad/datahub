@@ -348,7 +348,7 @@ def _sql_server_authority(jtds: bool, rest: str) -> str:
         if not authority:
             raise UnreadableAddress("no server in a SQL Server address")
     instance_property = properties.get("instancename") or properties.get("instance")
-    if _is_ipv6(authority):
+    if is_ipv6(authority):
         authority = f"[{authority}]"
     match = _SQL_SERVER_NAME.fullmatch(authority)
     if not match:
@@ -376,7 +376,8 @@ def _unbrace(value: str) -> str:
     return value
 
 
-def _is_ipv6(text: str) -> bool:
+def is_ipv6(text: str) -> bool:
+    """An IPv6 literal, with or without a %zone suffix."""
     try:
         ipaddress.IPv6Address(text)
     except ValueError:
